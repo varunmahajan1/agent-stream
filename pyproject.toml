@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-stream"
-version = "0.1.0"
+version = "0.2.0"
 description = "Typed SSE event system for multi-agent orchestration — agent handoffs, tool execution, thinking phases, response streaming"
 readme = "README.md"
 license = { text = "MIT" }

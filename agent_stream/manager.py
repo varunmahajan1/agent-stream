@@ -9,8 +9,9 @@ Provides:
 import asyncio
 import json
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 from .events import (
     AgentEvent,
@@ -18,9 +19,17 @@ from .events import (
     AgentIntroEvent,
     ToolStartEvent,
     ToolDoneEvent,
+    ErrorEvent,
+    StreamEndEvent,
 )
 
 logger = logging.getLogger(__name__)
+
+#: Callback invoked on a contract violation (see ``SessionEventQueue``). Receives
+#: the offending event: the dropped post-finish event, or the synthetic
+#: ``StreamEndEvent(status="aborted")`` emitted when a queue is torn down without
+#: a terminal event.
+ViolationHook = Callable[[AgentEvent], None]
 
 
 class SessionEventQueue:
@@ -43,14 +52,23 @@ class SessionEventQueue:
             yield f"data: {json.dumps(event_dict)}\\n\\n"
     """
 
-    def __init__(self, session_id: str, max_tool_history: int = 50) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        max_tool_history: int = 50,
+        on_violation: Optional[ViolationHook] = None,
+    ) -> None:
         self.session_id = session_id
         self.max_tool_history = max_tool_history
+        #: Called on a contract violation (emit-after-finish, or teardown
+        #: without a terminal event). Overridable at any time.
+        self.on_violation = on_violation
 
         self._subscribers: set[asyncio.Queue] = set()
         self._current_agent: str = ""
         self._tool_history: list = []
         self._closed = False
+        self._finished = False
 
     # ── Subscription ─────────────────────────────────────────────────────────
 
@@ -72,10 +90,42 @@ class SessionEventQueue:
 
         Automatically sets ``session_id`` on the event and updates internal
         state (current agent, tool history).
+
+        Emitting after :meth:`finish` is a contract violation: the event is
+        dropped, a warning is logged, and :attr:`on_violation` is invoked.
         """
         if self._closed:
             return
+        if self._finished:
+            logger.warning(
+                "Emit-after-finish on session %s: dropping %s event",
+                self.session_id, getattr(event, "type", "?"),
+            )
+            self._invoke_violation(event)
+            return
 
+        self._dispatch(event)
+
+    async def finish(self, status: str = "complete", reason: Optional[str] = None) -> None:
+        """Emit the single terminal ``StreamEndEvent`` for this stream.
+
+        Idempotent: the first call emits exactly one terminal event and records
+        the finished state; subsequent calls (and calls after close) are no-ops
+        and never raise. After this, further :meth:`emit` calls are dropped as
+        contract violations.
+        """
+        if self._finished or self._closed:
+            return
+        self._finished = True
+        self._dispatch(StreamEndEvent(status=status, reason=reason))
+
+    @property
+    def is_finished(self) -> bool:
+        """True once a terminal ``StreamEndEvent`` has been emitted."""
+        return self._finished
+
+    def _dispatch(self, event: AgentEvent) -> None:
+        """Stamp, serialise, update state, and fan out to subscribers."""
         event.session_id = self.session_id
         payload = event.to_dict()
 
@@ -105,6 +155,17 @@ class SessionEventQueue:
 
         self._subscribers -= dead
 
+    def _invoke_violation(self, event: AgentEvent) -> None:
+        """Invoke the ``on_violation`` hook, tolerating sync or async callbacks."""
+        if self.on_violation is None:
+            return
+        try:
+            result = self.on_violation(event)
+            if asyncio.iscoroutine(result):
+                asyncio.ensure_future(result)
+        except Exception:   # pragma: no cover - callback misbehaviour must not break the stream
+            logger.exception("on_violation callback raised for session %s", self.session_id)
+
     # ── State ─────────────────────────────────────────────────────────────────
 
     @property
@@ -127,7 +188,23 @@ class SessionEventQueue:
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
     def close(self) -> None:
-        """Mark queue as closed and drop all subscribers."""
+        """Tear down the queue, guaranteeing a terminal event first.
+
+        If the stream was never :meth:`finish`-ed, this auto-emits a
+        ``StreamEndEvent(status="aborted")`` to every subscriber before dropping
+        them and invokes :attr:`on_violation`. No subscriber ever sees a stream
+        end without a terminal event. Idempotent.
+        """
+        if self._closed:
+            return
+        if not self._finished:
+            self._finished = True
+            abort = StreamEndEvent(status="aborted", reason="closed without terminal event")
+            self._dispatch(abort)
+            logger.warning(
+                "Session %s closed without a terminal event; auto-aborting", self.session_id
+            )
+            self._invoke_violation(abort)
         self._closed = True
         self._subscribers.clear()
 
@@ -183,11 +260,44 @@ class SSEManager:
             return self._queues.get(session_id)
 
     async def remove(self, session_id: str) -> None:
-        """Close and remove a session queue."""
+        """Close and remove a session queue.
+
+        Closing enforces the terminal-event guarantee: if the queue was never
+        finished, subscribers receive an auto-emitted ``StreamEndEvent``
+        (``status="aborted"``) before teardown.
+        """
         async with self._lock:
             if session_id in self._queues:
                 self._queues[session_id].close()
                 del self._queues[session_id]
+
+    #: Alias for :meth:`remove` — reads better at cleanup call sites.
+    close = remove
+
+    @asynccontextmanager
+    async def session(self, session_id: str):
+        """Scope a session so the terminal-event guarantee is structural.
+
+        On clean exit, emits ``finish("complete")`` if the block did not already
+        finish. On exception, emits an ``ErrorEvent`` (error is content) followed
+        by ``finish("error", reason=str(exc))``, then re-raises. Either way the
+        stream ends with exactly one ``StreamEndEvent``.
+
+        Example::
+
+            async with manager.session(session_id) as queue:
+                await queue.emit(AgentStartedEvent(name="coder", task="build"))
+                ...   # any exception here still yields a terminal event
+        """
+        queue = await self.get_or_create(session_id)
+        try:
+            yield queue
+        except Exception as exc:
+            await queue.emit(ErrorEvent(severity="fatal", message=str(exc)))
+            await queue.finish(status="error", reason=str(exc))
+            raise
+        else:
+            await queue.finish(status="complete")
 
     async def emit(self, session_id: str, event: AgentEvent) -> None:
         """Emit an event directly to a session (no-op if session not found)."""

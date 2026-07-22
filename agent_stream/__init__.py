@@ -29,6 +29,7 @@ from .events import (
     TaskStatusChangeEvent,
     FileEvent,
     AgentMessageEvent,
+    StreamEndEvent,
 )
 from .manager import SSEManager, SessionEventQueue
 
@@ -53,9 +54,10 @@ __all__ = [
     "TaskStatusChangeEvent",
     "FileEvent",
     "AgentMessageEvent",
+    "StreamEndEvent",
     # Manager
     "SSEManager",
     "SessionEventQueue",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

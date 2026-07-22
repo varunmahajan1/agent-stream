@@ -10,7 +10,7 @@ All events:
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, ClassVar, Dict, List, Optional
 
 
 def _now() -> str:
@@ -22,6 +22,12 @@ def _now() -> str:
 @dataclass
 class AgentEvent:
     """Base class for all agent events."""
+
+    #: Marks the single terminal event of a stream. Only ``StreamEndEvent``
+    #: sets this ``True`` — it lets clients/middleware detect the finalizer
+    #: generically without matching on ``type``. See ``StreamEndEvent``.
+    terminal: ClassVar[bool] = False
+
     type: str = ""
     timestamp: str = field(default_factory=_now)
     session_id: str = ""
@@ -31,6 +37,7 @@ class AgentEvent:
             "type": self.type,
             "timestamp": self.timestamp,
             "sessionId": self.session_id,
+            "terminal": self.terminal,
         }
 
 
@@ -391,3 +398,33 @@ class PingEvent(AgentEvent):
     """Keepalive ping to prevent SSE connection timeouts."""
     def __post_init__(self):
         self.type = "ping"
+
+
+# ── Terminal ──────────────────────────────────────────────────────────────────
+
+@dataclass
+class StreamEndEvent(AgentEvent):
+    """The single terminal event that ends every stream.
+
+    Clients finalize on exactly this event — never on ``ErrorEvent``. An error
+    is content, not an ending; a stream that errored still ends with a
+    ``StreamEndEvent`` carrying ``status="error"``. See the "terminal-event
+    guarantee" section in the README.
+
+    ``status`` is one of: ``complete`` (clean finish), ``error`` (finished
+    because of a failure), ``aborted`` (torn down without a proper terminal).
+    """
+    terminal: ClassVar[bool] = True
+
+    status: str = "complete"    # "complete" | "error" | "aborted"
+    reason: Optional[str] = None
+
+    def __post_init__(self):
+        self.type = "stream_end"
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = super().to_dict()
+        d.update({"status": self.status})
+        if self.reason:
+            d["reason"] = self.reason
+        return d
